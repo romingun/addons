@@ -22,7 +22,17 @@ RS485_DEVICE = {
         
         'power':    { 'id': '36', 'cmd': '43', 'ack': 'C3' },
         'away':    { 'id': '36', 'cmd': '45', 'ack': 'C5' },
+        # 예약(나비엔 'N시간마다 M분 가동'): 데이터 01 설정 / 00 해제(해제 시 일반 난방으로 전환)
+        'reserve':  { 'id': '36', 'cmd': '46', 'ack': 'C6' },
         'target':   { 'id': '36', 'cmd': '44', 'ack': 'C4' }
+    },
+    'fan': {
+        # 실내공기 환기(환풍기). 상태 data = [에러][전원][풍량 1~3][?][?]
+        # 주의: 환풍기의 ACK는 ID 32가 아니라 F7 0E 01 C1/C2 로 들어옴
+        'state':    { 'id': '32', 'cmd': '81' },
+
+        'power':    { 'id': '32', 'cmd': '41', 'ack': 'C1' },
+        'speed':    { 'id': '32', 'cmd': '42', 'ack': 'C2' }
     },
     'plug': {
         'state':    { 'id': '50', 'cmd': '81' },
@@ -70,9 +80,21 @@ DISCOVERY_PAYLOAD = {
         'temp_cmd_t': '~/setTemp/command',
         'curr_temp_t': '~/curTemp/state',
 #        "modes": [ "off", "heat", "fan_only" ],     # 외출 모드는 fan_only로 매핑
-        'modes': [ 'heat', 'off' ],     # 외출 모드는 off로 매핑
-        'min_temp': '5',
+        'modes': [ 'heat', 'auto', 'off' ],     # 예약은 auto, 외출 모드는 off로 매핑
+        'min_temp': '10',     # 조절기 특성 응답(0x8F) 기준 하한 10, 상한 40
         'max_temp': '40'
+    } ],
+    'fan': [ {
+        '_intg': 'fan',
+        '~': 'ezville/fan_{:0>2d}_{:0>2d}',
+        'name': 'ezville_fan_{:0>2d}_{:0>2d}',
+        'stat_t': '~/power/state',
+        'cmd_t': '~/power/command',
+        'percentage_state_topic': '~/speed/state',
+        'percentage_command_topic': '~/speed/command',
+        'speed_range_min': 1,     # 1: 약, 2: 중, 3: 강
+        'speed_range_max': 3,
+        'icon': 'mdi:fan'
     } ],
     'plug': [ {
         '_intg': 'switch',
@@ -131,7 +153,22 @@ DISCOVERY_PAYLOAD = {
         'name': 'ezville_batch-outing_{:0>2d}_{:0>2d}',
         'stat_t': '~/outing/state',
         'icon': 'mdi:home-circle'
+    },
+    {
+        '_intg': 'event',
+        '~': 'ezville/batch_{:0>2d}_{:0>2d}',
+        'name': 'ezville_batch-elevator_{:0>2d}_{:0>2d}',
+        'stat_t': '~/elevator/state',
+        'event_types': [ 'called', 'arrived' ],
+        'icon': 'mdi:elevator-passenger'
     } ]
+}
+
+# 엘리베이터 이벤트: 월패드 → 일괄스위치 F7 33 01 43 01 [코드]
+# 10: 호출 접수 (현관 스위치 호출 시), 80: 도착 (월패드/스위치 호출 모두)
+ELEVATOR_EVENT = {
+    '10': 'called',
+    '80': 'arrived'
 }
 
 # STATE 확인용 Dictionary
@@ -211,7 +248,10 @@ def ezville_loop(config):
     
     # 이전에 전달된 패킷인지 판단을 위한 캐쉬
     MSG_CACHE = {}
-    
+
+    # 엘리베이터 이벤트 중복 발행 방지용 (마지막 코드 및 시간)
+    ELEVATOR_LAST = {'code': None, 'time': 0}
+
     # MQTT Discovery Que
     DISCOVERY_DELAY = config['discovery_delay']
     DISCOVERY_LIST = []
@@ -378,7 +418,11 @@ def ezville_loop(config):
                 else:
                     STATE_PACKET = False
                     ACK_PACKET = False
-                    
+
+                    # 엘리베이터 이벤트 (월패드 → 일괄스위치 명령, STATE/ACK 패킷이 아님)
+                    if packet[2:8] == '330143':
+                        await elevator_event(packet[10:12])
+
                     # STATE 패킷인지 확인
                     if packet[2:4] in STATE_HEADER and packet[6:8] in STATE_HEADER[packet[2:4]][1]:
                         STATE_PACKET = True
@@ -389,8 +433,10 @@ def ezville_loop(config):
                     if STATE_PACKET or ACK_PACKET:
                         # MSG_CACHE에 없는 새로운 패킷이거나 FORCE_UPDATE 실행된 경우만 실행
                         if MSG_CACHE.get(packet[0:10]) != packet[10:] or FORCE_UPDATE:
-                            name = STATE_HEADER[packet[2:4]][0]                            
-                            if name == 'light':
+                            name = STATE_HEADER[packet[2:4]][0]
+                            # 조명 그룹은 0x11~ 이므로 상위 니블이 1인 패킷만 처리
+                            # (환풍기 ACK가 F7 0E 01 C1 로 들어와 거실 조명 상태를 덮어쓰는 문제 방지)
+                            if name == 'light' and packet[4] == '1':
                                 # ROOM ID
                                 rid = int(packet[5], 16)
                                 # ROOM의 light 갯수 + 1
@@ -425,9 +471,10 @@ def ezville_loop(config):
                                 # room의 조절기 수 (현재 하나 뿐임)
                                 src = 1
                                 
+                                # data = [에러][난방 bit][외출 bit][예약 bit][온수] + 방별 (설정, 현재) 온도
                                 onoff_state = bin(int(packet[12:14], 16))[2:].zfill(8)
-                                away_state = bin(int(packet[14:16], 16))[2:].zfill(8)
-                                
+                                reserve_state = bin(int(packet[16:18], 16))[2:].zfill(8)
+
                                 for rid in range(1, rc + 1):
                                     discovery_name = '{}_{:0>2d}_{:0>2d}'.format(name, rid, src)
                                     
@@ -451,15 +498,15 @@ def ezville_loop(config):
                                     if int(curT) > 127:
                                         curT = str(int(curT) + 0.5 - 128)                 
                                     
-                                    if onoff_state[8 - rid ] == '1':
+                                    if onoff_state[8 - rid] == '1':
                                         onoff = 'heat'
-                                    # 외출 모드는 off로 
-                                    elif onoff_state[8 - rid] == '0' and away_state[8 - rid] == '1':
+                                    # 예약(N시간마다 M분 가동)은 auto로
+                                    elif reserve_state[8 - rid] == '1':
+                                        onoff = 'auto'
+                                    # 외출 모드 및 나머지는 off로
+                                    # (이전에는 모든 bit가 0인 방이 직전 방의 값을 그대로 물려받았음)
+                                    else:
                                         onoff = 'off'
-#                                    elif onoff_state[8 - rid] == '0' and away_state[8 - rid] == '0':
-#                                        onoff = 'off'
-#                                    else:
-#                                        onoff = 'off'
 
                                     await update_state(name, 'power', rid, src, onoff)
                                     await update_state(name, 'curTemp', rid, src, curT)
@@ -543,7 +590,36 @@ def ezville_loop(config):
                                 # 직전 처리 State 패킷은 저장
                                 if STATE_PACKET:
                                     MSG_CACHE[packet[0:10]] = packet[10:]
-                            
+
+                            # 환풍기는 ACK가 ID 0E로 들어오므로 STATE 패킷만 처리
+                            elif name == 'fan' and STATE_PACKET:
+                                # 환풍기는 하나라서 강제 설정
+                                rid = 1
+                                sfc = 1
+
+                                discovery_name = '{}_{:0>2d}_{:0>2d}'.format(name, rid, sfc)
+
+                                if discovery_name not in DISCOVERY_LIST:
+                                    DISCOVERY_LIST.append(discovery_name)
+
+                                    payload = DISCOVERY_PAYLOAD[name][0].copy()
+                                    payload['~'] = payload['~'].format(rid, sfc)
+                                    payload['name'] = payload['name'].format(rid, sfc)
+
+                                    # 장치 등록 후 DISCOVERY_DELAY초 후에 State 업데이트
+                                    await mqtt_discovery(payload)
+                                    await asyncio.sleep(DISCOVERY_DELAY)
+
+                                onoff = 'ON' if int(packet[12:14], 16) > 0 else 'OFF'
+                                speed = int(packet[14:16], 16)
+
+                                await update_state(name, 'power', rid, sfc, onoff)
+                                # 꺼짐(00) 상태에서는 마지막 풍량 유지
+                                if 1 <= speed <= 3:
+                                    await update_state(name, 'speed', rid, sfc, str(speed))
+
+                                MSG_CACHE[packet[0:10]] = packet[10:]
+
                             # 일괄차단기 ACK PACKET은 상태 업데이트에 반영하지 않음
                             elif name == 'batch' and STATE_PACKET:
                                 # 일괄차단기는 하나라서 강제 설정
@@ -609,6 +685,28 @@ def ezville_loop(config):
         mqtt_client.publish(topic, json.dumps(payload))
 
     
+    # 엘리베이터 이벤트를 MQTT Event로 Publish
+    async def elevator_event(code):
+        event = ELEVATOR_EVENT.get(code)
+
+        if event is None:
+            log('[INFO] 알 수 없는 엘리베이터 코드: {}'.format(code))
+            return
+
+        # 같은 이벤트가 짧은 시간에 반복 수신되면 한 번만 발행
+        now = time.time()
+        if ELEVATOR_LAST['code'] == code and now - ELEVATOR_LAST['time'] < 5:
+            return
+        ELEVATOR_LAST['code'] = code
+        ELEVATOR_LAST['time'] = now
+
+        topic = STATE_TOPIC.format('batch_01_01', 'elevator')
+        mqtt_client.publish(topic, json.dumps({'event_type': event}))
+
+        if mqtt_log:
+            log('[LOG] ->> HA : {} >> {}'.format(topic, event))
+
+
     # 장치 State를 MQTT로 Publish
     async def update_state(device, state, id1, id2, value):
         nonlocal DEVICE_STATE
@@ -650,23 +748,28 @@ def ezville_loop(config):
             else:
                 if device == 'thermostat':                        
                     if topics[2] == 'power':
-                        if value == 'heat':
-                            
-                            sendcmd = checksum('F7' + RS485_DEVICE[device]['power']['id'] + '1' + str(idx) + RS485_DEVICE[device]['power']['cmd'] + '01010000')
-                            recvcmd = 'F7' + RS485_DEVICE[device]['power']['id'] + '1' + str(idx) + RS485_DEVICE[device]['power']['ack']
-                            statcmd = [key, value]
-                           
-                            await CMD_QUEUE.put({'sendcmd': sendcmd, 'recvcmd': recvcmd, 'statcmd': statcmd})
-                        
-                        # Thermostat는 외출 모드를 Off 모드로 연결
+                        # heat: 난방 ON (43 01). 단, 예약 중이면 예약 해제(46 00) - 해제 시 일반 난방으로 전환됨
+                        if value == 'heat' and cur_state == 'auto':
+                            cmd_key, data = 'reserve', '00'
+                        elif value == 'heat':
+                            cmd_key, data = 'power', '01'
+                        # auto: 예약 설정 (46 01). 'N시간마다 M분' 값은 나비엔 조절기 설정을 따름
+                        # 예약을 다시 설정하면 조절기 타이머가 초기화되어 즉시 M분 가동함
+                        elif value == 'auto':
+                            cmd_key, data = 'reserve', '01'
+                        # Thermostat는 외출 모드를 Off 모드로 연결 (45 01)
                         elif value == 'off':
- 
-                            sendcmd = checksum('F7' + RS485_DEVICE[device]['away']['id'] + '1' + str(idx) + RS485_DEVICE[device]['away']['cmd'] + '01010000')
-                            recvcmd = 'F7' + RS485_DEVICE[device]['away']['id'] + '1' + str(idx) + RS485_DEVICE[device]['away']['ack']
-                            statcmd = [key, value]
-                           
-                            await CMD_QUEUE.put({'sendcmd': sendcmd, 'recvcmd': recvcmd, 'statcmd': statcmd})
-                        
+                            cmd_key, data = 'away', '01'
+                        else:
+                            log('[WARNING] 지원하지 않는 난방 모드: {}'.format(value))
+                            return
+
+                        sendcmd = checksum('F7' + RS485_DEVICE[device][cmd_key]['id'] + '1' + str(idx) + RS485_DEVICE[device][cmd_key]['cmd'] + '01' + data + '0000')
+                        recvcmd = 'F7' + RS485_DEVICE[device][cmd_key]['id'] + '1' + str(idx) + RS485_DEVICE[device][cmd_key]['ack']
+                        statcmd = [key, value]
+
+                        await CMD_QUEUE.put({'sendcmd': sendcmd, 'recvcmd': recvcmd, 'statcmd': statcmd})
+
 #                        elif value == 'off':
 #                        
 #                            sendcmd = checksum('F7' + RS485_DEVICE[device]['power']['id'] + '1' + str(idx) + RS485_DEVICE[device]['power']['cmd'] + '01000000')
@@ -708,7 +811,37 @@ def ezville_loop(config):
 #                                if debug:
 #                                    log('[DEBUG] Queued ::: sendcmd: {}, recvcmd: {}'.format(sendcmd, recvcmd))
 
-                elif device == 'light':                         
+                elif device == 'fan':
+                    commands = []
+
+                    if topics[2] == 'power':
+                        commands.append(('power', '01' if value == 'ON' else '00', key, value))
+
+                    elif topics[2] == 'speed':
+                        speed = int(float(value))
+
+                        # 풍량 0은 끄기로 처리
+                        if speed <= 0:
+                            commands.append(('power', '00', topics[1] + 'power', 'OFF'))
+                        else:
+                            speed = min(speed, 3)
+                            # 꺼진 상태에서 풍량을 지정하면 먼저 켬
+                            if DEVICE_STATE.get(topics[1] + 'power') != 'ON':
+                                commands.append(('power', '01', topics[1] + 'power', 'ON'))
+                            commands.append(('speed', '{:02X}'.format(speed), key, str(speed)))
+
+                    for cmd_key, data, stat_key, stat_value in commands:
+                        sendcmd = checksum('F7' + RS485_DEVICE[device][cmd_key]['id'] + '0' + str(idx) + RS485_DEVICE[device][cmd_key]['cmd'] + '01' + data + '0000')
+                        # 환풍기 ACK는 ID 0E로 들어옴 (성공 판정은 State 패킷 기준)
+                        recvcmd = 'F70E0' + str(idx) + RS485_DEVICE[device][cmd_key]['ack']
+                        statcmd = [stat_key, stat_value]
+
+                        await CMD_QUEUE.put({'sendcmd': sendcmd, 'recvcmd': recvcmd, 'statcmd': statcmd})
+
+                        if debug:
+                            log('[DEBUG] Queued ::: sendcmd: {}, recvcmd: {}, statcmd: {}'.format(sendcmd, recvcmd, statcmd))
+
+                elif device == 'light':
                     pwr = '01' if value == 'ON' else '00'
                         
                     sendcmd = checksum('F7' + RS485_DEVICE[device]['power']['id'] + '1' + str(idx) + RS485_DEVICE[device]['power']['cmd'] + '030' + str(sid) + pwr + '000000')
